@@ -240,7 +240,7 @@ const getAllReservasi = (req, res) => {
     });
 };
 
-// ===================== 4. UPDATE RESERVASI (OTOMATIS KOSONGKAN KAMAR JIKA CANCEL/CHECK_OUT) =====================
+// ===================== 4. UPDATE RESERVASI =====================
 const updateReservasi = (req, res) => {
     const id = parseInt(req.params.id, 10);
 
@@ -279,12 +279,18 @@ const updateReservasi = (req, res) => {
         const statusLower = String(status_reservasi || '').toLowerCase();
         if (['cancelled', 'dibatalkan', 'check_out'].includes(statusLower)) {
             pool.query('SELECT id_kamar FROM reservasi WHERE id_reservasi = ?', [id], (errSelect, rows) => {
-                if (!errSelect && rows.length > 0 && rows[0].id_kamar) {
-                    pool.query("UPDATE kamar SET status = 'tersedia' WHERE id_kamar = ?", [rows[0].id_kamar]);
+                if (errSelect || rows.length === 0 || !rows[0].id_kamar) {
+                    return res.status(200).json({ message: 'Reservasi berhasil diperbarui', id_reservasi: id });
                 }
-                return res.status(200).json({
-                    message: 'Reservasi diperbarui dan status kamar dikembalikan menjadi tersedia',
-                    id_reservasi: id
+
+                pool.query("UPDATE kamar SET status = 'tersedia' WHERE id_kamar = ?", [rows[0].id_kamar], (errKamar) => {
+                    if (errKamar) {
+                        console.error("Gagal mengembalikan status kamar:", errKamar);
+                    }
+                    return res.status(200).json({
+                        message: 'Reservasi diperbarui dan status kamar dikembalikan menjadi tersedia',
+                        id_reservasi: id
+                    });
                 });
             });
         } else {
@@ -293,7 +299,7 @@ const updateReservasi = (req, res) => {
     });
 };
 
-// ===================== 5. DELETE RESERVASI (HAPUS RIWAYAT BESERTA PEMBAYARAN) =====================
+// ===================== 5. DELETE RESERVASI =====================
 const deleteReservasi = (req, res) => {
     const id = parseInt(req.params.id, 10);
 
@@ -312,8 +318,7 @@ const deleteReservasi = (req, res) => {
                 return res.status(500).json({ message: "Gagal memulai transaksi hapus" });
             }
 
-            // Cek data reservasi dulu untuk memastikan kamar bebas jika belum dibatalkan
-            connection.query('SELECT id_kamar, status_reservasi FROM reservasi WHERE id_reservasi = ?', [id], (errFind, rows) => {
+            connection.query('SELECT id_kamar FROM reservasi WHERE id_reservasi = ?', [id], (errFind, rows) => {
                 if (errFind) {
                     return fail(connection, res, 500, "Gagal memeriksa data reservasi", errFind);
                 }
@@ -325,30 +330,36 @@ const deleteReservasi = (req, res) => {
 
                 const kamarId = rows[0].id_kamar;
 
-                // 1. Hapus data pembayaran terkait dulu agar tidak terkena Foreign Key error
                 connection.query('DELETE FROM pembayaran WHERE id_reservasi = ?', [id], (errDelPay) => {
                     if (errDelPay) {
                         return fail(connection, res, 500, "Gagal menghapus riwayat pembayaran", errDelPay);
                     }
 
-                    // 2. Hapus data reservasi
                     connection.query('DELETE FROM reservasi WHERE id_reservasi = ?', [id], (errDelRes) => {
                         if (errDelRes) {
                             return fail(connection, res, 500, "Gagal menghapus riwayat reservasi", errDelRes);
                         }
 
-                        // 3. Pastikan kamar kembali tersedia jika masih terisi oleh reservasi ini
-                        if (kamarId) {
-                            connection.query("UPDATE kamar SET status = 'tersedia' WHERE id_kamar = ?", [kamarId]);
-                        }
+                        const finishCommit = () => {
+                            connection.commit((errCommit) => {
+                                if (errCommit) {
+                                    return fail(connection, res, 500, "Gagal menyelesaikan penghapusan riwayat", errCommit);
+                                }
+                                connection.release();
+                                return res.status(200).json({ message: 'Riwayat reservasi berhasil dihapus' });
+                            });
+                        };
 
-                        connection.commit((errCommit) => {
-                            if (errCommit) {
-                                return fail(connection, res, 500, "Gagal menyelesaikan penghapusan riwayat", errCommit);
-                            }
-                            connection.release();
-                            return res.status(200).json({ message: 'Riwayat reservasi berhasil dihapus' });
-                        });
+                        if (kamarId) {
+                            connection.query("UPDATE kamar SET status = 'tersedia' WHERE id_kamar = ?", [kamarId], (errUpd) => {
+                                if (errUpd) {
+                                    return fail(connection, res, 500, "Gagal mengembalikan status kamar", errUpd);
+                                }
+                                finishCommit();
+                            });
+                        } else {
+                            finishCommit();
+                        }
                     });
                 });
             });
