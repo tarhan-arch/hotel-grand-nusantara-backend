@@ -1,8 +1,7 @@
-// controllers/reservasiController.js
+// controllers/reservasicontroller.js
 const pool = require('../config/db');
 
 // ===================== HELPER =====================
-// Fungsi untuk melempar error dengan pesan yang jelas
 const fail = (connection, res, statusCode, message, errorDetail = null) => {
     return connection.rollback(() => {
         connection.release();
@@ -14,12 +13,12 @@ const fail = (connection, res, statusCode, message, errorDetail = null) => {
     });
 };
 
-// ===================== CREATE RESERVASI =====================
+// ===================== 1. CREATE RESERVASI =====================
 const createReservasi = (req, res) => {
     const {
         id_tamu,
         id_tipe_kamar,
-        id_kamar, // Tetap diterima sebagai cadangan jika frontend mengirimnya di field id_kamar
+        id_kamar,
         tanggal_check_in,
         tanggal_check_out,
         total_biaya,
@@ -28,10 +27,8 @@ const createReservasi = (req, res) => {
         status_reservasi
     } = req.body;
 
-    // Ambil ID tipe kamar (prioritaskan id_tipe_kamar, jika kosong pakai id_kamar dari frontend)
     const targetTipeId = id_tipe_kamar || id_kamar;
 
-    // --- 1. VALIDASI INPUT ---
     if (!id_tamu || !targetTipeId || !tanggal_check_in || !tanggal_check_out) {
         return res.status(400).json({
             message: "Data tidak lengkap. Pastikan id_tamu, id_tipe_kamar, tanggal_check_in, dan tanggal_check_out terisi."
@@ -59,14 +56,12 @@ const createReservasi = (req, res) => {
         });
     }
 
-    // --- 2. AMBIL KONEKSI UNTUK TRANSACTION ---
     pool.getConnection((err, connection) => {
         if (err) {
             console.error(" Gagal ambil koneksi dari pool:", err);
             return res.status(500).json({ message: "Gagal terhubung ke database" });
         }
 
-        // --- 3. MULAI TRANSACTION ---
         connection.beginTransaction((errTrx) => {
             if (errTrx) {
                 connection.release();
@@ -74,7 +69,6 @@ const createReservasi = (req, res) => {
                 return res.status(500).json({ message: "Gagal memulai transaksi" });
             }
 
-            // --- 3B. CARI KAMAR TERSEDIA SECARA ACAK SESUAI TIPE KAMAR ---
             const queryCariKamar = `
                 SELECT id_kamar, nomor_kamar 
                 FROM kamar 
@@ -101,7 +95,6 @@ const createReservasi = (req, res) => {
                 const kamarTerpilih = kamarRows[0];
                 const idKamarNum = kamarTerpilih.id_kamar;
 
-                // --- 4. INSERT KE TABEL reservasi ---
                 const queryReservasi = `
                     INSERT INTO reservasi 
                     (id_tamu, id_kamar, tanggal_check_in, tanggal_check_out, total_biaya, status_reservasi) 
@@ -122,13 +115,11 @@ const createReservasi = (req, res) => {
                     }
 
                     const newReservasiId = resultReservasi.insertId;
-                    console.log(" INSERT reservasi sukses. insertId =", newReservasiId, "| Kamar:", kamarTerpilih.nomor_kamar);
 
                     if (!newReservasiId) {
-                        return fail(connection, res, 500, "Insert reservasi tidak menghasilkan ID. Cek struktur tabel reservasi.");
+                        return fail(connection, res, 500, "Insert reservasi tidak menghasilkan ID.");
                     }
 
-                    // --- 5. INSERT KE TABEL pembayaran ---
                     const queryPembayaran = `
                         INSERT INTO pembayaran 
                         (id_reservasi, metode, status_verifikasi, jumlah_bayar, tanggal_bayar) 
@@ -146,7 +137,6 @@ const createReservasi = (req, res) => {
                             return fail(connection, res, 500, "Gagal mencatat pembayaran. Reservasi dibatalkan.", errPembayaran);
                         }
 
-                        // --- 5B. UBAH STATUS KAMAR TERPILIH MENJADI 'terisi' ---
                         connection.query(
                             "UPDATE kamar SET status = 'terisi' WHERE id_kamar = ?",
                             [idKamarNum],
@@ -155,7 +145,6 @@ const createReservasi = (req, res) => {
                                     return fail(connection, res, 500, "Gagal memperbarui status kamar.", errUpdateKamar);
                                 }
 
-                                // --- 6. COMMIT ---
                                 connection.commit((errCommit) => {
                                     if (errCommit) {
                                         return fail(connection, res, 500, "Gagal menyimpan transaksi (commit)", errCommit);
@@ -189,10 +178,23 @@ const createReservasi = (req, res) => {
     });
 };
 
-// --- ENDPOINT 2: GET /api/reservasi/user/:userId ---
+// ===================== 2. GET RESERVASI BY USER =====================
 const getReservasiByUser = (req, res) => {
     const { userId } = req.params;
-    const query = `SELECT * FROM reservasi WHERE id_tamu = ?`;
+    const query = `
+        SELECT 
+            r.*, 
+            p.status_verifikasi, 
+            p.metode,
+            k.nomor_kamar,
+            tk.nama_tipe
+        FROM reservasi r
+        LEFT JOIN pembayaran p ON r.id_reservasi = p.id_reservasi
+        LEFT JOIN kamar k ON r.id_kamar = k.id_kamar
+        LEFT JOIN tipe_kamar tk ON k.id_tipe_kamar = tk.id_tipe_kamar
+        WHERE r.id_tamu = ?
+        ORDER BY r.id_reservasi DESC
+    `;
 
     pool.query(query, [userId], (err, rows) => {
         if (err) {
@@ -207,10 +209,8 @@ const getReservasiByUser = (req, res) => {
     });
 };
 
-// --- ENDPOINT 3: GET /api/reservasi ---
+// ===================== 3. GET ALL RESERVASI =====================
 const getAllReservasi = (req, res) => {
-    // Join ke tabel pembayaran, tamu, kamar, dan tipe_kamar
-    // MENGGUNAKAN CODE BARU 
     const query = `
         SELECT 
             r.*, 
@@ -240,7 +240,7 @@ const getAllReservasi = (req, res) => {
     });
 };
 
-// --- ENDPOINT 4: PUT /api/reservasi/:id ---
+// ===================== 4. UPDATE RESERVASI (OTOMATIS KOSONGKAN KAMAR JIKA CANCEL/CHECK_OUT) =====================
 const updateReservasi = (req, res) => {
     const id = parseInt(req.params.id, 10);
 
@@ -260,7 +260,7 @@ const updateReservasi = (req, res) => {
     if (status_reservasi !== undefined) { fields.push('status_reservasi = ?'); values.push(status_reservasi); }
 
     if (fields.length === 0) {
-        return res.status(400).json({ message: 'Tidak ada data yang di ubah' });
+        return res.status(400).json({ message: 'Tidak ada data yang diubah' });
     }
 
     values.push(id);
@@ -276,11 +276,24 @@ const updateReservasi = (req, res) => {
             return res.status(404).json({ message: 'Reservasi tidak ditemukan' });
         }
 
-        res.status(200).json({ message: 'Reservasi berhasil diperbarui', id_reservasi: id });
+        const statusLower = String(status_reservasi || '').toLowerCase();
+        if (['cancelled', 'dibatalkan', 'check_out'].includes(statusLower)) {
+            pool.query('SELECT id_kamar FROM reservasi WHERE id_reservasi = ?', [id], (errSelect, rows) => {
+                if (!errSelect && rows.length > 0 && rows[0].id_kamar) {
+                    pool.query("UPDATE kamar SET status = 'tersedia' WHERE id_kamar = ?", [rows[0].id_kamar]);
+                }
+                return res.status(200).json({
+                    message: 'Reservasi diperbarui dan status kamar dikembalikan menjadi tersedia',
+                    id_reservasi: id
+                });
+            });
+        } else {
+            return res.status(200).json({ message: 'Reservasi berhasil diperbarui', id_reservasi: id });
+        }
     });
 };
 
-// --- ENDPOINT 5: DELETE /api/reservasi/:id ---
+// ===================== 5. DELETE RESERVASI (HAPUS RIWAYAT BESERTA PEMBAYARAN) =====================
 const deleteReservasi = (req, res) => {
     const id = parseInt(req.params.id, 10);
 
@@ -288,19 +301,58 @@ const deleteReservasi = (req, res) => {
         return res.status(400).json({ message: "ID reservasi tidak valid" });
     }
 
-    const query = 'DELETE FROM reservasi WHERE id_reservasi = ?';
-
-    pool.query(query, [id], (err, result) => {
+    pool.getConnection((err, connection) => {
         if (err) {
-            console.error("Error deleting reservasi:", err);
-            return res.status(500).json({ message: "Terjadi kesalahan pada server", error: err.message });
+            return res.status(500).json({ message: "Gagal terhubung ke database" });
         }
 
-        if (result.affectedRows === 0) {
-            return res.status(404).json({ message: 'Reservasi tidak ditemukan' });
-        }
+        connection.beginTransaction((errTrx) => {
+            if (errTrx) {
+                connection.release();
+                return res.status(500).json({ message: "Gagal memulai transaksi hapus" });
+            }
 
-        res.status(200).json({ message: 'Reservasi berhasil dihapus' });
+            // Cek data reservasi dulu untuk memastikan kamar bebas jika belum dibatalkan
+            connection.query('SELECT id_kamar, status_reservasi FROM reservasi WHERE id_reservasi = ?', [id], (errFind, rows) => {
+                if (errFind) {
+                    return fail(connection, res, 500, "Gagal memeriksa data reservasi", errFind);
+                }
+
+                if (rows.length === 0) {
+                    connection.release();
+                    return res.status(404).json({ message: 'Reservasi tidak ditemukan' });
+                }
+
+                const kamarId = rows[0].id_kamar;
+
+                // 1. Hapus data pembayaran terkait dulu agar tidak terkena Foreign Key error
+                connection.query('DELETE FROM pembayaran WHERE id_reservasi = ?', [id], (errDelPay) => {
+                    if (errDelPay) {
+                        return fail(connection, res, 500, "Gagal menghapus riwayat pembayaran", errDelPay);
+                    }
+
+                    // 2. Hapus data reservasi
+                    connection.query('DELETE FROM reservasi WHERE id_reservasi = ?', [id], (errDelRes) => {
+                        if (errDelRes) {
+                            return fail(connection, res, 500, "Gagal menghapus riwayat reservasi", errDelRes);
+                        }
+
+                        // 3. Pastikan kamar kembali tersedia jika masih terisi oleh reservasi ini
+                        if (kamarId) {
+                            connection.query("UPDATE kamar SET status = 'tersedia' WHERE id_kamar = ?", [kamarId]);
+                        }
+
+                        connection.commit((errCommit) => {
+                            if (errCommit) {
+                                return fail(connection, res, 500, "Gagal menyelesaikan penghapusan riwayat", errCommit);
+                            }
+                            connection.release();
+                            return res.status(200).json({ message: 'Riwayat reservasi berhasil dihapus' });
+                        });
+                    });
+                });
+            });
+        });
     });
 };
 
